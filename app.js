@@ -1,0 +1,377 @@
+// K 행: [글자, 레벨, 획수, 음독, 훈독, 한국 한자음, 한국어 훈음, 부품]
+const app = document.getElementById('app');
+const V = new URL(document.currentScript.src).searchParams.get('v') || ''; // index.html 의 ?v= 를 데이터·그림에도 붙여 브라우저 캐시에 옛 파일이 남지 않게 한다
+const byChar = new Map(K.map((r, i) => [r[0], i]));
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// 한국어에서 ')' 뒤에 조사가 바로 붙은 말(몸(月)의, 입(口)으로)이 줄 끝에서 갈라지지 않게
+// 보이지 않는 끊지 않는 연결자(WORD JOINER)를 넣는다. 화면에는 보이지 않고, 데이터 파일은 건드리지 않는다.
+const escKo = s => esc(s).replace(/([가-힣])\(/g, '$1\u2060(').replace(/\)(?=[가-힣])/g, ')\u2060');
+const NS = 'http://www.w3.org/2000/svg';
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const ko = r => r[5].join('·') || '';
+// '→'로 나뉜 문장을 단계(.st) 덩어리로 묶는다. 화살표는 앞 구절에 끊지 않는 공백으로 붙여
+// 줄이 바뀌어도 화살표가 혼자 줄 끝·줄 앞에 떨어지지 않고 구절이 통째로 내려간다.
+// 흐름 화살표(앞뒤가 띄어쓴 ' → ')만 나누고, '개(犬→大)'처럼 괄호 안 부품 표기의 화살표는 그대로 둔다.
+function flowHTML(text, last = 'b', atomicAll = true) {
+  const s = String(text);
+  const parts = s.split(/\s+→\s*/);
+  if (parts.length === 1) return escKo(s);
+  const arr = '<span class="arr">\u00a0→</span>'; // 끊지 않는 공백: 화살표가 앞 구절과 떨어지지 않고, 복사하면 띄어쓰기가 남는다
+  // 세 단계 이상이면 마지막 두 단계를 한 덩어리로 묶는다: 짧은 결론이 혼자 한 줄을 차지하지 않게
+  const tailLen = parts.length >= 3 ? 2 : 1;
+  const head = parts.slice(0, parts.length - tailLen), tail = parts.slice(parts.length - tailLen);
+  const out = head.map((p, k) => (k === 0 && !atomicAll) ? escKo(p) + arr : `<span class="st">${escKo(p)}${arr}</span>`);
+  out.push(tail.length === 1
+    ? `<${last} class="st">${escKo(tail[0])}</${last}>`
+    : `<span class="st">${escKo(tail[0])}${arr} <${last}>${escKo(tail[1])}</${last}></span>`);
+  return out.join(' ');
+}
+const cell = i => `<a href="#/k/${K[i][0]}" title="${esc(K[i][6][0] || '')}"><span class="ch" lang="ja">${K[i][0]}</span><small>${i + 1} ${esc(K[i][5][0] || '')}</small></a>`;
+const grid = ids => `<div class="grid">${ids.map(cell).join('')}</div>`;
+
+// 부품 설명: [뜻, 그림]. 표에 없으면 한자 정보로 대신한다.
+function partInfo(el) {
+  if (P[el]) return P[el];
+  const i = byChar.get(el);
+  return i === undefined ? [el, ''] : [K[i][6][0], ''];
+}
+
+// ---------- 페이지 ----------
+// 본 한자 기록 (급수별 진도 막대용)
+const seen = new Set(JSON.parse(localStorage.getItem('seen') || '[]'));
+const LV = { 5: ['입문 기초', '기초 필수 한자'], 4: ['초급 도약', '일상 회화 한자'], 3: ['중급 핵심', '실용 독해 한자'], 2: ['중상급 완성', '비즈니스·뉴스 한자'], 1: ['상급 마스터', '심화 상용한자 전체'] };
+const kana = s => (s || '').replace(/[.-]/g, '');
+// r[8] = [상용한자표 음 수, 훈 수]: build.py 가 표 읽기를 앞에 두므로 앞 n 개가 표 읽기, 나머지는 표 외 읽기
+const jo = (r, t) => r[t].slice(0, r[8] ? r[8][t - 3] : r[t].length), gai = (r, t) => r[8] ? r[t].slice(r[8][t - 3]) : [];
+const tcard = i => { const r = K[i]; return `<a class="tk" href="#/k/${r[0]}"><span class="tn">${i + 1} ${esc(r[5][0] || '')}</span><span class="lv">N${r[1]}</span>
+  <span class="ch" lang="ja">${r[0]}</span><b>${esc(r[6].slice(0, 2).join(' / '))}</b><small lang="ja">${esc([jo(r, 3)[0], kana(jo(r, 4)[0])].filter(Boolean).join(' · '))}</small></a>`; };
+const today = () => shuffle(K.map((_, i) => i)).slice(0, 12).map(tcard).join('');
+const box = (c, href) => `<a class="kbox" href="#/k/${c}" lang="ja">${c}</a>`;
+
+function home() {
+  const n = [0, 0, 0, 0, 0, 0], s = [0, 0, 0, 0, 0, 0]; K.forEach(r => { n[r[1]]++; if (seen.has(r[0])) s[r[1]]++; });
+  const m = c => esc(K[byChar.get(c)][6][0]);
+  app.innerHTML = `<section class="hero">
+   <div><span class="pill">눈으로 보고 원리로 이해하는 한자 학습</span>
+    <h1>일본어 상용한자 <em>2,136자</em><br>그림으로 머릿속에 반짝!</h1>
+    <p class="lead"><b class="first">무작정 외우지 마세요!</b><br><b>그림 조각별 색 구분</b>, <b>직관적인 연상 그림</b>,<br>그리고 <b>획순 애니메이션</b>으로 한자의 모양과 뜻이 자연스럽게 연결됩니다.</p>
+    <form class="hsearch" role="search"><label class="sr" for="hq">한자 검색</label>
+     <input id="hq" type="search" placeholder="한자, 음독, 훈독, 그림 조각으로 검색 (예: 毎, 東, 밝을 명)" autocomplete="off"><button>검색</button></form>
+    <p class="often">자주 찾는 검색: ${['明', '東', '影'].map(c => `<a href="#/k/${c}"><span lang="ja">${c}</span> (${m(c)})</a>`).join('')}</p></div>
+   <aside class="combo"><p class="cap">그림 조각 조합 &amp; 연상 예시</p>
+    <div class="eq">${box('日')}<span>+</span>${box('月')}<span>=</span><a class="kbox big2" href="#/k/明" lang="ja">日月</a></div>
+    <div class="eqn"><span>해 (太陽)</span><span></span><span>달 (月)</span><span></span><span>明 · ${m('明')}</span></div>
+    <p class="say">“낮의 <b>해(日)</b>와 밤의 <b>달(月)</b>이 함께 모여 세상을 환하게 <b>비춘다(明)</b>”</p></aside>
+  </section>
+  <div class="sh"><h2>JLPT 급수별 상용한자</h2><span>총 ${K.length.toLocaleString()}자 수록</span></div>
+  <div class="levels">${[5, 4, 3, 2, 1].map(l => `<a class="lvc l${l}" href="#/n${l}"><span class="tag">${LV[l][0]}</span><b>N${l}</b><span>${n[l].toLocaleString()}자</span>
+    <i class="bar" title="본 한자 ${s[l]}자"><i style="width:${Math.max(2, s[l] / n[l] * 100)}%"></i></i><small>${LV[l][1]}</small></a>`).join('')}</div>
+  <section class="start"><div class="sh"><div><h2>처음이라면 이렇게 공부해 보세요</h2><p>한자는 사물을 본뜬 그림 조각의 조합입니다. 각 한자 페이지에서 그림 조각별 색 구분과 연상 그림, 획순 애니메이션을 볼 수 있습니다.</p></div>
+    <div class="btns"><a class="btn" href="#/guide">공부 가이드 읽기</a><a class="btn main" href="#/n5?o=p">N5 그림 조각 먼저 시작하기 →</a></div></div>
+   <div class="steps">${[['그림 조각별 색 구분', '복잡해 보이는 한자도 그림 조각별로 색상을 나누어 구조를 한눈에 파악합니다.'],
+      ['직관적인 연상 그림', '각 그림 조각이 결합해 만들어내는 의미를 그림과 스토리로 연결해 오래 기억합니다.'],
+      ['획순 애니메이션', '올바른 획순과 필기 방향을 부드러운 애니메이션으로 따라 익힐 수 있습니다.']]
+      .map(([t, d], k) => `<div class="step s${k}"><i></i><div><b>${k + 1}. ${t}</b><p>${d}</p></div></div>`).join('')}</div></section>
+  <div class="sh"><h2>오늘의 한자 <small class="cnt">추천 12선</small></h2><button id="more" class="btn">다른 한자 보기</button></div>
+  <div class="today" id="today">${today()}</div>`;
+  document.getElementById('more').onclick = () => { document.getElementById('today').innerHTML = today(); };
+  app.querySelector('.hsearch').onsubmit = e => { e.preventDefault(); location.hash = '#/search/' + encodeURIComponent(document.getElementById('hq').value); };
+}
+
+// 암기 체크 (별)
+const known = new Set(JSON.parse(localStorage.getItem('known') || '[]'));
+const toggleKnown = c => { known.has(c) ? known.delete(c) : known.add(c); localStorage.setItem('known', JSON.stringify([...known])); return known.has(c); };
+const LVD = { 5: '일본어 기초를 다지는 가장 중요한 상용한자입니다.', 4: '일상 회화에 자주 나오는 한자입니다.', 3: '신문과 책을 읽기 시작할 때 꼭 필요한 한자입니다.', 2: '비즈니스와 뉴스에서 자주 보는 한자입니다.', 1: '상용한자 전체를 완성하는 심화 한자입니다.' };
+const yomi = r => [jo(r, 3)[0], kana(jo(r, 4)[0])].filter(Boolean).join('・');
+const kcard = i => { const r = K[i], k = known.has(r[0]); return `<div class="kc${k ? ' known' : ''}"><a href="#/k/${r[0]}" title="${esc(r[6][0] || '')}">
+  <span class="ch" lang="ja">${r[0]}</span><span class="kno">${i + 1} <b>${esc(r[5][0] || '')}</b></span><small lang="ja">${esc(yomi(r))}</small></a>
+  <button class="star" data-c="${r[0]}" aria-pressed="${k}" aria-label="${r[0]} 암기 체크">${k ? '★' : '☆'}</button></div>`; };
+
+function level(l, q) {
+  const parts = q.get('o') === 'p', show = localStorage.getItem('yomi') !== '0';
+  let ids = K.map((_, i) => i).filter(i => K[i][1] === l);
+  if (parts) ids.sort((a, b) => K[a][2] - K[b][2] || a - b); // 획수 적은(부품이 되는) 글자부터
+  const f = K[ids[0]], prog = () => { const d = ids.filter(i => known.has(K[i][0])).length;
+    document.getElementById('done').textContent = `${d} / ${ids.length}자 완료`; document.getElementById('pbar').style.width = Math.max(2, d / ids.length * 100) + '%'; };
+  app.innerHTML = `<section class="lvhead l${l}"><div class="crumb"><a href="#/">홈</a> › <b>JLPT N${l} 한자</b><span class="tag">${LV[l][0]} 과정</span><label class="sw"><input type="checkbox" id="yomi"${show ? ' checked' : ''}><i></i>일본어 음·훈독 표시</label></div>
+   <div class="lvtop"><div><h1>JLPT N${l} 한자 <em>${ids.length.toLocaleString()}자</em></h1><p>${LVD[l]} 타일을 클릭해 그림과 예문을 학습하세요.</p></div>
+    <div class="prog"><span>내 학습 달성률 <b id="done"></b></span><i class="bar"><i id="pbar"></i></i></div></div>
+   <div class="lvtools"><div class="seg"><a href="#/n${l}"${parts ? '' : ' aria-current="page"'}>레벨 그대로 (1~${ids.length})</a><a href="#/n${l}?o=p"${parts ? ' aria-current="page"' : ''}>그림 조각 먼저 보기</a></div>
+    <span class="sp"></span>
+    <a class="btn main" href="#/test/n${l}">실력 테스트</a></div></section>
+  <div class="hint"><span>첫 번째 한자 <b>「${byChar.get(f[0]) + 1} ${f[0]} (${esc(f[6][0])})」</b> 카드를 클릭하면 상세 학습 화면을 볼 수 있습니다.</span><span>오른쪽 위 별(☆)을 누르면 암기 체크</span></div>
+  <div class="kgrid${show ? '' : ' noyomi'}" id="kg">${ids.map(kcard).join('')}</div>`;
+  prog();
+  document.getElementById('yomi').onchange = e => { localStorage.setItem('yomi', e.target.checked ? '1' : '0'); document.getElementById('kg').classList.toggle('noyomi', !e.target.checked); };
+  document.getElementById('kg').onclick = e => { const b = e.target.closest('.star'); if (!b) return;
+    const k = toggleKnown(b.dataset.c); b.textContent = k ? '★' : '☆'; b.setAttribute('aria-pressed', k); b.parentNode.classList.toggle('known', k); prog(); };
+}
+
+function svg(cls, label) {
+  const s = document.createElementNS(NS, 'svg');
+  s.setAttribute('viewBox', '0 0 109 109'); s.setAttribute('class', 'kv ' + cls);
+  s.setAttribute('role', 'img'); s.setAttribute('aria-label', label);
+  s.innerHTML = '<path class="guide" d="M54.5,0V109M0,54.5H109"/>';
+  return s;
+}
+const path = (d, into) => { const p = document.createElementNS(NS, 'path'); p.setAttribute('d', d); into.appendChild(p); return p; };
+
+function kanji(ch) {
+  const i = byChar.get(ch);
+  if (i === undefined) return notFound();
+  const r = K[i];
+  seen.add(ch); localStorage.setItem('seen', JSON.stringify([...seen]));
+  const kb = () => known.has(ch) ? '★ 암기 완료됨' : '☆ 암기 체크';
+  app.innerHTML = `<div class="topbar"><a href="#/n${r[1]}">← N${r[1]} 목록으로</a><span class="sp"></span>
+    <button class="btn${known.has(ch) ? ' kn' : ''}" id="knb" aria-pressed="${known.has(ch)}">${kb()}</button>
+    <span class="pn2">${i ? `<a href="#/k/${K[i - 1][0]}">‹ ${i} <span lang="ja">${K[i - 1][0]}</span></a>` : ''}${i < K.length - 1 ? `<a href="#/k/${K[i + 1][0]}">${i + 2} <span lang="ja">${K[i + 1][0]}</span> ›</a>` : ''}</span></div>
+  <section class="khead"><div class="kbig" lang="ja">${ch}</div>
+    <div class="kti"><p class="badges l${r[1]}"><span class="tag">JLPT N${r[1]}</span> 상용한자 ${i + 1}번 · 총 ${r[2]}획 <span class="type" id="tb" hidden></span></p>
+    <p class="kmean"><b>${esc(r[6][0])}</b> <span id="means">${r[6].length > 1 ? '(' + esc(r[6].slice(1).join(', ')) + ')' : ''}</span></p></div>
+    <button class="btn" id="say">🔊 대표 발음 듣기</button></section>
+  <div class="kcols"><section class="card kpics"><div class="ch2"><h2>그림으로 보기</h2><small>눈으로 익히는 3단계 시각화</small></div>
+    <div class="pics3"><figure id="f1"><figcaption><b>그림 조각별 색 구분</b></figcaption></figure><figure id="f2"><figcaption><b>연상 그림</b></figcaption></figure>
+      <figure id="f3"><figcaption><b>획순</b> <button id="replay">▷ 다시 보기</button></figcaption></figure></div>
+    <p class="story" id="story" hidden></p><p class="formula" id="formula"></p></section>
+   <section class="card kinfo"><div class="ch2"><h2>기본 정보</h2></div><dl class="read">
+    <dt>한국 한자음</dt><dd class="eum">${esc(ko(r))}</dd>
+    <dt>음독 <small lang="ja">(音読み)</small></dt><dd lang="ja">${jo(r, 3).map(x => `<span class="kana on">${esc(x)}</span>`).join('') || ''}</dd>
+    <dt>훈독 <small lang="ja">(訓読み)</small></dt><dd lang="ja">${jo(r, 4).map(x => `<span class="kana kun">${esc(x)}</span>`).join('') || ''}</dd>
+    ${gai(r, 3).length + gai(r, 4).length ? `<dt>표 외 읽기 <small>(상용한자표 밖)</small></dt><dd lang="ja">${gai(r, 3).map(x => `<span class="kana on gai">${esc(x)}</span>`).join('')}${gai(r, 4).map(x => `<span class="kana kun gai">${esc(x)}</span>`).join('')}</dd>` : ''}
+    <dt>핵심 뜻</dt><dd id="mean">“${esc(r[6][0])}”${r[6].length > 1 ? ' · ' + esc(r[6].slice(1).join(', ')) : ''}</dd></dl></section>
+   <section class="card kety"><div class="ch2"><h2>한자 모양 해설</h2><span class="type" id="tb2" hidden></span></div><div id="ety"><p class="note">해설을 준비하고 있습니다.</p></div></section></div>
+  <div class="sh"><h2>실전 단어 &amp; 예문 학습</h2><label class="sw"><input type="checkbox" id="hide"${localStorage.getItem('hidefuri') === '1' ? ' checked' : ''}><i></i>히라가나 가리기 (마우스 올리면 표시)</label></div>
+  <div id="ex" class="excols${localStorage.getItem('hidefuri') === '1' ? ' hidefuri' : ''}"></div>
+  ${K.some(x => x[7].includes(ch)) ? `<p class="center"><a class="btn" href="#/part/${ch}"><span lang="ja">${ch}</span>이(가) 그림 조각으로 들어간 한자 보기 →</a></p>` : ''}
+  <div id="rel"></div>`;
+  document.getElementById('knb').onclick = e => { const k = toggleKnown(ch); e.target.textContent = kb(); e.target.classList.toggle('kn', k); e.target.setAttribute('aria-pressed', k); };
+  document.getElementById('say').onclick = () => say([jo(r, 3)[0], kana(jo(r, 4)[0])].filter(Boolean).join('、'));
+  document.getElementById('hide').onchange = e => { localStorage.setItem('hidefuri', e.target.checked ? '1' : '0'); document.getElementById('ex').classList.toggle('hidefuri', e.target.checked); };
+
+  // 같은 부품을 쓰는 한자
+  const els = [...new Set(r[7])];
+  document.getElementById('rel').innerHTML = els.map(el => {
+    const ids = K.map((_, j) => j).filter(j => j !== i && K[j][7].includes(el)).slice(0, 16);
+    return ids.length ? `<h2><a href="#/part/${el}">${el}</a> 그림 조각이 들어간 한자</h2>${grid(ids)}` : '';
+  }).join('');
+
+  window.KD = d => { if (d.c === ch && document.getElementById('f1')) { draw(d.p, r); explain(d.e, r); examples(d.x || []); } }; // 늦게 도착한 다른 글자 데이터는 버린다
+  const s = document.createElement('script');
+  s.src = `data/k/${ch.codePointAt(0).toString(16)}.js?v=${V}`; s.onload = () => s.remove();
+  document.body.appendChild(s);
+}
+
+function draw(parts, r) {
+  const ch = r[0];
+  // 같은 부품(예: 国의 囗 앞뒤)은 같은 색
+  const color = new Map(); parts.forEach(([el], n) => { const k = el || '#' + n; if (!color.has(k)) color.set(k, color.size % 6); });
+  const cOf = ([el], n) => color.get(el || '#' + n);
+
+  const s1 = svg('', `${ch}의 그림 조각별 색 구분`), s2 = svg('', `${ch}의 연상 그림`);
+  const groups = new Map();
+  parts.forEach((p, n) => {
+    const c = cOf(p, n);
+    if (!groups.has(c)) { const g = document.createElementNS(NS, 'g'); g.setAttribute('class', 'p' + c); s1.appendChild(g); groups.set(c, [g, p[0]]); }
+    p[1].forEach(d => path(d, groups.get(c)[0]));
+  });
+  document.getElementById('f1').prepend(s1);
+  const story = window.PIC && PIC[ch]; // 삽화가 있으면 삽화를, 없으면 부품 그림 조합을 보여 준다
+  if (story) {
+    const im = new Image(); im.src = `img/${ch.codePointAt(0).toString(16)}.webp?v=${V}`; im.alt = story; im.className = 'kv';
+    document.getElementById('f2').prepend(im);
+  } else document.getElementById('f2').prepend(s2);
+
+  // 연상 그림: 각 부품 자리에 그림을 놓는다 (그림이 없는 부품은 획을 그대로 둔다)
+  const chips = [];
+  groups.forEach(([g, el], c) => {
+    const b = g.getBBox(), [name, emoji] = el ? partInfo(el) : ['', ''];
+    if (emoji) {
+      const t = document.createElementNS(NS, 'text');
+      const size = Math.max(22, Math.min(b.width, b.height, 60));
+      t.setAttribute('x', b.x + b.width / 2); t.setAttribute('y', b.y + b.height / 2);
+      t.setAttribute('font-size', size); t.setAttribute('text-anchor', 'middle'); t.setAttribute('dominant-baseline', 'central');
+      t.textContent = emoji; s2.appendChild(t);
+    } else s2.appendChild(g.cloneNode(true));
+    if (el && el !== ch) chips.push(`<a class="chip p${c}" href="#/part/${el}"><span class="e">${emoji}</span><span><b lang="ja">${el}</b> ${esc(name)}</span></a>`);
+  });
+  document.getElementById('formula').innerHTML = chips.length
+    ? `<b lang="ja">${ch}</b> = ${chips.join(' + ')}`
+    : groups.size > 1 ? '' // 金처럼 획 덩어리는 나뉘지만 이름 붙은 부품이 없는 글자
+    : `<span><b lang="ja">${ch}</b>은(는) 더 나눌 수 없는 기본 글자입니다. 다른 한자의 그림 조각으로 쓰입니다.</span>`;
+  // 연상 문장도 → 앞뒤 구절을 한 덩어리로 묶어, 짧은 뒷부분(→ 등, 등지다)만 어정쩡하게 쪼개지지 않게 한다
+  if (story) Object.assign(document.getElementById('story'), { innerHTML: flowHTML('연상: ' + story, 'b', false), hidden: false });
+
+  // 획순
+  const play = () => {
+    document.querySelector('#f3 svg')?.remove();
+    const s3 = svg('draw', `${ch}의 획순, 총 ${r[2]}획`);
+    parts.flatMap(p => p[1]).forEach((d, n) => {
+      const p = path(d, s3); p.setAttribute('pathLength', 1); p.style.animationDelay = n * 0.5 + 's';
+      const [x, y] = d.match(/-?[\d.]+/g), t = document.createElementNS(NS, 'text');
+      t.setAttribute('class', 'num'); t.setAttribute('x', x - 6); t.setAttribute('y', +y + 2); t.textContent = n + 1; s3.appendChild(t);
+    });
+    document.getElementById('f3').prepend(s3);
+  };
+  document.getElementById('replay').onclick = play; play();
+}
+
+// 뜻 + 모양 해설 (review/ety_out*.json). 없으면 기본 정보의 훈음만 남는다
+function explain(e, r) {
+  if (!e) return;
+  document.getElementById('formula').remove(); // 검수한 부품 설명이 있으면 획 데이터로 만든 공식은 겹치거나 틀린다(学 = 子)
+  document.getElementById('mean').innerHTML = `“${esc(r[6][0])}” · ${esc(e.mean.join(', '))}`;
+  document.getElementById('means').textContent = `(${e.mean.join(', ')})`;
+  ['tb', 'tb2'].forEach(id => Object.assign(document.getElementById(id), { textContent: e.type + '문자', hidden: false }));
+  const role = p => `<li><b lang="ja">${esc(p.c)}</b> <span class="role">${esc(p.role)}</span>${p.name && p.name !== p.c ? ' ' + esc(p.name) : ''}</li>`; // 이름을 모르는 부품은 글자와 역할만
+  document.getElementById('ety').innerHTML = `<div class="etybody">${e.parts && e.parts.length ? `<ul class="roles">${e.parts.map(role).join('')}</ul>` : ''}
+    <div class="etytxt"><p class="exp">${flowHTML(e.exp, 'span', false)}</p><p class="chain">${flowHTML(e.chain, 'b', false)}</p>
+    ${e.note ? `<p class="note">${escKo(e.note)}</p>` : ''}</div></div>`;
+}
+
+// 일본어 읽어 주기: 미리 만든 자연음성 mp3(오디오 폴더)를 먼저 재생하고,
+// mp3 가 없는 문장·단어는 브라우저 내장 일본어 음성으로 읽는다.
+// 파일 이름은 gen2.py 와 같은 FNV-1a 64bit(UTF-8) base36 해시 → audio/<앞2자>/<해시>.mp3
+const ttsCache = new Map();
+function ttsHash(text) {
+  let h = ttsCache.get(text);
+  if (h) return h;
+  let n = 0xcbf29ce484222325n;
+  for (const b of new TextEncoder().encode(text)) { n ^= BigInt(b); n = (n * 0x100000001b3n) & 0xffffffffffffffffn; }
+  if (n === 0n) n = 1n;
+  h = n.toString(36); ttsCache.set(text, h); return h;
+}
+let curAudio = null, jaVoice;
+function stopSay() {
+  if (curAudio) { const a = curAudio; curAudio = null; a.pause(); a.removeAttribute('src'); }
+  if (window.speechSynthesis) speechSynthesis.cancel();
+}
+// 설치된 음성 중 일본어를 고른다 (Google 일본어 > Kyoko·Otoya·Nanami 등 > 나머지)
+function bestJa() {
+  if (jaVoice !== undefined) return jaVoice;
+  const vs = window.speechSynthesis ? speechSynthesis.getVoices().filter(v => /^ja([-_]|$)/i.test(v.lang)) : [];
+  const rank = v => [/Google/i.test(v.name) ? 0 : /Kyoko|Otoya|Nanami|Haruka|Ayumi|Siri/i.test(v.name) ? 1 : 2, v.localService ? 1 : 0];
+  vs.sort((a, b) => { const x = rank(a), y = rank(b); return x[0] - y[0] || x[1] - y[1]; });
+  return (jaVoice = vs[0] || null);
+}
+function speak(text) {
+  if (!window.speechSynthesis) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'ja-JP'; u.rate = .9;
+  const v = bestJa(); if (v) u.voice = v;
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+// key: mp3 를 찾을 텍스트(기본 text). 예문은 한자+가나 원문, 단어는 읽기(가나)를 키로 쓴다.
+function say(text, key) {
+  if (!window.speechSynthesis && !window.Audio) return;
+  stopSay();
+  const h = ttsHash(key || text);
+  const a = new Audio(`audio/${h.slice(0, 2)}/${h}.mp3`);
+  let said = false;
+  // mp3 가 없거나 재생 실패: 내장 음성으로. 이미 다른 소리로 바뀌었으면 아무 것도 하지 않는다
+  const fallback = () => { if (said || curAudio !== a) return; said = true; speak(text); };
+  curAudio = a;
+  a.addEventListener('error', fallback);
+  a.addEventListener('ended', () => { if (curAudio === a) curAudio = null; });
+  a.play().catch(fallback);
+}
+if (window.speechSynthesis) speechSynthesis.addEventListener?.('voiceschanged', () => { jaVoice = undefined; });
+// [[글자, 읽기], ...] -> <ruby>, 배우는 한자는 강조
+// 짧은 루비(한자+후리가나 한 단위)는 줄 끝에서 갈라지지 않게 묶고, 문장처럼 긴 루비는 그대로 접히게 둔다.
+// 가타카나 단어(バスケットボール)도 단어 중간에서 끊기지 않게 한 덩어리로 묶는다 (最長 11자 → 모바일 폭에 들어간다).
+const KW = /[ァ-ヶー・]{2,}/g;
+const rb = (segs, ch) => segs.map(([t, r]) => {
+  if (!r) return esc(t).replace(KW, m => `<span class="nw">${m}</span>`);
+  const h = ch ? esc(t).split(ch).join(`<mark>${ch}</mark>`) : esc(t);
+  return `<ruby${t.length <= 6 ? ' class="nb"' : ''}>${h}<rt>${esc(r)}</rt></ruby>`;
+}).join('');
+const kanaOf = segs => segs.map(([t, r]) => r || t).join('');
+function examples(xs) {
+  const box = document.getElementById('ex');
+  if (!box || !xs.length) return;
+  const ch = location.hash.split('/')[2] && decodeURIComponent(location.hash.split('/')[2]), r = K[byChar.get(ch)];
+  // data-say: 브라우저 음성이 읽을 글(가나) · data-key: mp3 를 찾을 원문(예문은 한자+가나 원문으로 해시)
+  const sp = (t, label, key) => `<button class="spk" data-say="${esc(t)}"${key ? ` data-key="${esc(key)}"` : ''} aria-label="${label} 듣기">🔊</button>`;
+  box.innerHTML = [['on', '음독', r[3].join('・')], ['kun', '훈독', r[4].map(kana).join('・')]].map(([t, name, rd]) => {
+    const list = xs.filter(x => x.t === t);
+    return list.length ? `<section class="card exs"><div class="ch2"><span class="tag ${t}">${name}</span><b>예시 단어와 문장</b><small lang="ja">${esc(rd)}</small></div>${list.map(x => `<div class="exw">
+      <div class="wl"><span class="word" lang="ja">${rb(x.w, ch)}</span><span class="wko">${escKo(x.ko)}</span>${sp(kanaOf(x.w), '단어')}</div>
+      <p class="ja" lang="ja">${rb(x.ja, ch)} ${sp(kanaOf(x.ja), '문장', x.ja.map(g => g[0]).join(''))}</p><p class="kor">${escKo(x.kor)}</p></div>`).join('')}</section>` : '';
+  }).join('');
+  box.onclick = e => { const b = e.target.closest('.spk'); if (b) say(b.dataset.say, b.dataset.key); };
+}
+
+function partsIndex() {
+  const n = new Map(); K.forEach(r => new Set(r[7]).forEach(el => n.set(el, (n.get(el) || 0) + 1)));
+  app.innerHTML = `<h1>그림 조각 색인 (${n.size}개)</h1><p>많이 쓰이는 그림 조각부터 나열했습니다. 숫자는 그 그림 조각이 들어간 한자 수입니다.</p><div class="grid">${
+    [...n].sort((a, b) => b[1] - a[1]).map(([el, c]) => `<a href="#/part/${el}" title="${esc(partInfo(el)[0])}"><span class="ch" lang="ja">${el}</span><small>${partInfo(el)[1]} ${c}자</small></a>`).join('')}</div>`;
+}
+function part(el) {
+  const ids = K.map((_, i) => i).filter(i => K[i][7].includes(el));
+  const [name, emoji] = partInfo(el);
+  app.innerHTML = `<div class="head"><div class="big" lang="ja">${esc(el)}</div><div><div class="ko">${emoji} ${esc(name)}</div>
+    <div class="meta">이 그림 조각이 들어간 한자 ${ids.length}자${byChar.has(el) ? ` · <a href="#/k/${el}">한자 페이지</a>` : ''}</div></div></div>${grid(ids)}`;
+}
+
+function search(q) {
+  const s = q.trim().toLowerCase();
+  const ids = s ? K.map((_, i) => i).filter(i => { const r = K[i]; return s.includes(r[0]) || r[5].includes(s) || [...r[3], ...r[4]].some(x => x.replace(/[.-]/g, '') === s) || r[6].some(x => x.includes(s)); }) : [];
+  app.innerHTML = `<h1>"${esc(q)}" 검색 결과 ${ids.length}자</h1>${ids.length ? grid(ids) : '<p>결과가 없습니다. 한자, 한국 한자음(예: 지), 뜻(예: 지탱), 일본어 읽기(예: シ, ささえる)로 찾아보세요.</p>'}`;
+}
+
+function test(l) {
+  const pool = K.map((_, i) => i).filter(i => !l || K[i][1] === l);
+  const label = i => K[i][6][0];
+  const qs = shuffle([...pool]).slice(0, 20); let n = 0, score = 0;
+  const ask = () => {
+    if (n === qs.length) {
+      app.innerHTML = `<h1>결과: ${qs.length}문제 중 ${score}개 정답</h1><p><button id="again">다시 하기</button></p><h2>출제된 한자</h2>${grid(qs)}`;
+      return void (document.getElementById('again').onclick = () => test(l));
+    }
+    const a = qs[n], opts = shuffle([a, ...shuffle(pool.filter(i => i !== a && label(i) !== label(a))).slice(0, 3)]);
+    app.innerHTML = `<h1>암기 테스트 ${l ? 'N' + l : '전체'} <span class="meta">${n + 1} / ${qs.length}</span></h1>
+      <div class="tools">레벨: <a href="#/test">전체</a>${[5, 4, 3, 2, 1].map(x => `<a href="#/test/n${x}">N${x}</a>`).join('')}</div>
+      <div class="card quiz"><div class="big" lang="ja">${K[a][0]}</div>${opts.map(i => `<button data-i="${i}">${esc(label(i))}</button>`).join('')}
+      <p aria-live="polite" id="fb"></p></div>`;
+    app.querySelectorAll('.quiz button').forEach(b => b.onclick = () => {
+      const right = +b.dataset.i === a; score += right;
+      app.querySelectorAll('.quiz button').forEach(x => { x.disabled = true; if (+x.dataset.i === a) x.classList.add('ok'); });
+      if (!right) b.classList.add('no');
+      document.getElementById('fb').innerHTML = `${right ? '정답입니다.' : '틀렸습니다.'} <button id="next">다음</button>`;
+      const nx = document.getElementById('next'); nx.onclick = () => { n++; ask(); }; nx.focus();
+    });
+  };
+  ask();
+}
+
+function guide() {
+  app.innerHTML = `<h1>한자 공부 가이드</h1><div class="card">
+  <h2>1. 그림 조각부터</h2><p>支는 <b>十(가지)</b>와 <b>又(손)</b>으로 이루어집니다. 가지를 든 손&nbsp;→ “받치다, 지탱하다”. 이렇게 그림 조각의 뜻을 알면 2,136자를 통째로 외우지 않아도 됩니다. <a href="#/parts">그림 조각 색인</a>에서 자주 쓰이는 그림 조각을 먼저 익히세요.</p>
+  <h2>2. 그림으로 연상</h2><p>각 한자 페이지의 “연상 그림”은 그림 조각 자리에 그 조각을 뜻하는 그림을 놓은 것입니다. 색 구분 그림과 나란히 보면서 스스로 이야기를 만들어 보세요.</p>
+  <h2>3. 획순은 손으로</h2><p>획순 애니메이션을 보고 종이에 두세 번 따라 쓰면 형태가 훨씬 오래 남습니다.</p>
+  <h2>4. 순서</h2><p>레벨 페이지의 <b>그림 조각 먼저</b>는 획수가 적은 글자(다른 글자의 그림 조각이 되는 글자)부터 보여 줍니다. 초보자에게 권합니다.</p>
+  <h2>5. 테스트</h2><p><a href="#/test">암기 테스트</a>는 20문제씩 무작위로 출제됩니다.</p>
+  <h2>알아둘 점</h2><p>JLPT 레벨은 공식 목록이 없어, 가장 널리 쓰이는 Jonathan Waller(tanos.co.uk) 목록을 따랐습니다. 그 목록에 없는 172자는 옛 JLPT 등급으로 정했습니다.</p></div>`;
+}
+const notFound = () => { app.innerHTML = '<h1>찾을 수 없습니다</h1><p><a href="#/">처음으로</a></p>'; };
+
+// ---------- 라우터 ----------
+function route() {
+  const [p, qs] = decodeURIComponent(location.hash.slice(2)).split('?'), [a, b] = p.split('/'), q = new URLSearchParams(qs);
+  document.body.classList.toggle('home', !a);
+  document.querySelectorAll('nav a').forEach(x => x.toggleAttribute('aria-current', x.getAttribute('href') === '#/' + a));
+  const lv = s => /^n[1-5]$/.test(s || '') ? +s[1] : 0;
+  if (!a) home();
+  else if (lv(a)) level(lv(a), q);
+  else if (a === 'k') kanji(b);
+  else if (a === 'parts') partsIndex();
+  else if (a === 'part' && b) part(b);
+  else if (a === 'search') search(b || '');
+  else if (a === 'test') test(lv(b));
+  else if (a === 'random') return void location.replace('#/k/' + K[Math.random() * K.length | 0][0]);
+  else if (a === 'guide') guide();
+  else notFound();
+  scrollTo(0, 0);
+}
+document.getElementById('search').onsubmit = e => { e.preventDefault(); location.hash = '#/search/' + encodeURIComponent(document.getElementById('q').value); };
+addEventListener('keydown', e => { if (e.key === '/' && !/INPUT|TEXTAREA/.test(document.activeElement.tagName)) { e.preventDefault(); document.getElementById('q').focus(); } });
+addEventListener('hashchange', route); route();
