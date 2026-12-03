@@ -557,7 +557,7 @@ CONTACT = '''
 <h1>문의</h1>
 <p class="lead">사이트에 대해 궁금한 점이나 고칠 곳을 알려 주세요.</p>
 
-<p>이메일 <b><a href="mailto:bnutopia@naver.com">bnutopia@naver.com</a></b> 으로 보내 주시면 확인합니다.
+<p>이메일 <b><a href="mailto:kirakiranihongo@gmail.com">kirakiranihongo@gmail.com</a></b> 으로 보내 주시면 확인합니다.
 보통 2~3일 안에 답장 드리지만, 주말이나 명절에는 늦어질 수 있습니다.</p>
 
 <h2>이런 내용을 보내 주세요</h2>
@@ -631,7 +631,7 @@ PRIVACY = '''
 <p>사이트는 HTTPS로만 접속되며, 개인정보를 저장하는 자체 데이터베이스를 운영하지 않습니다.</p>
 
 <h2>8. 개인정보 관련 문의처</h2>
-<p>개인정보 처리와 관련한 문의는 <a href="mailto:bnutopia@naver.com">bnutopia@naver.com</a> 으로 보내 주세요.</p>
+<p>개인정보 처리와 관련한 문의는 <a href="mailto:kirakiranihongo@gmail.com">kirakiranihongo@gmail.com</a> 으로 보내 주세요.</p>
 
 <h2>9. 방침의 변경</h2>
 <p>내용이 바뀌면 이 페이지에 바뀐 내용과 시행일을 적어 알립니다. 이용자에게 중요한 변경은 시행 전에 미리 알립니다.</p>
@@ -703,7 +703,7 @@ TERMS = '''
 협의가 되지 않으면 관할 법원에 따릅니다.</p>
 
 <h2>제12조 (문의)</h2>
-<p>약관에 대한 문의는 <a href="mailto:bnutopia@naver.com">bnutopia@naver.com</a> 으로 보내 주세요.</p>
+<p>약관에 대한 문의는 <a href="mailto:kirakiranihongo@gmail.com">kirakiranihongo@gmail.com</a> 으로 보내 주세요.</p>
 
 <p class="updated">이 약관은 {{UPDATED}}부터 시행합니다.</p>
 '''.replace('{{UPDATED}}', UPDATED)
