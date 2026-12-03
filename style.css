@@ -293,3 +293,5 @@ mark{background:color-mix(in srgb,var(--gold) 30%,transparent)}
 .wordlist li{border-bottom:1px dashed var(--line);padding:.3rem 0}
 .wordlist .rd{color:var(--sub);font-size:.85rem}
 .grid.rel small{font-size:.65rem}
+.static .read{align-content:start}
+.pics3 img.kv{height:auto;object-fit:contain}
