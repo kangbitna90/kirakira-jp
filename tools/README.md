@@ -1,0 +1,46 @@
+# tools/build_static.py — 정적 페이지 생성기
+
+`kirakiranihongo.com`의 정적 HTML을 다시 만드는 스크립트입니다.
+사이트는 두 겹으로 되어 있습니다.
+
+- `index.html` + `app.js` + `#/k/枠` 주소를 쓰는 화면(SPA)
+- `k/枠/index.html`처럼 한자마다 따로 있는 정적 페이지(검색엔진·애드센스 크롤러용)
+
+정적 페이지는 미리 만들어 둔 파일이라, **한자 데이터를 고치면 이 스크립트를 다시 돌려야** 둘이 같아집니다.
+(SPA는 데이터를 바로 읽으므로 저절로 바뀝니다.)
+
+## 언제 돌리나
+
+- `data/index.js`, `data/k/*.js`, `data/pics.js`, `parts.js` 를 고친 뒤
+- 소개·문의·개인정보처리방침·이용약관 문구를 고칠 때 (이 4장은 `tools/build_static.py` 안에 글을 직접 넣어 두었습니다)
+
+## 실행
+
+저장소 폴더에서 (Python 3 필요):
+
+```
+python tools/build_static.py
+```
+
+한 글자만 다시 만들 때:
+
+```
+python tools/build_static.py kanji 枠
+```
+
+## 무엇을 만드나
+
+| 결과 | 개수 |
+| --- | --- |
+| `k/{한자}/index.html` | 2,136 |
+| `about/`, `contact/`, `privacy/`, `terms/` `index.html` | 4 |
+| `robots.txt` | 1 |
+| `sitemap.xml` (루트 + 4페이지 + 한자 2,136 = 2,141 URL) | 1 |
+
+## 올리기 전에
+
+- 정적 페이지는 2,140여 개라 한 번에 올리면 GitHub가 413(용량 초과)으로 막을 수 있습니다.
+  `git add`를 200~250개씩 나눠 커밋·푸시하세요.
+- 저장소 전체 파일 수가 20,000개를 넘지 않게 하세요(Cloudflare Pages 상한).
+  지금은 약 19,200개입니다.
+- `sitemap.xml`은 맨 마지막에 올리면 아직 없는 주소가 잠깐 노출되는 일이 없습니다.

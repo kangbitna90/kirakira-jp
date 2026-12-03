@@ -1,0 +1,773 @@
+# -*- coding: utf-8 -*-
+"""kirakiranihongo 정적 페이지 생성기
+
+  data/index.js, data/k/*.js, data/pics.js, parts.js 를 읽어
+  k/{한자}/index.html 2,136장, 소개·문의·개인정보처리방침·이용약관 4장,
+  robots.txt, sitemap.xml 을 다시 만든다.
+
+  실행:  python tools/build_static.py            (전체)
+         python tools/build_static.py kanji 枠   (한 글자만)
+"""
+import json, glob, os, re, sys, html, unicodedata
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SITE = 'https://kirakiranihongo.com'
+V = '20261203c'
+TODAY = '2026-12-03'
+
+# ---------- 데이터 적재 ----------
+def load():
+    s = open(f'{ROOT}/data/index.js', encoding='utf-8').read()
+    K = json.loads(s[s.index('['):s.rindex(']')+1])
+    p = open(f'{ROOT}/data/pics.js', encoding='utf-8').read()
+    PIC = json.loads(p[p.index('{', p.index('window.PIC')):p.rindex('}')+1])
+    pp = open(f'{ROOT}/parts.js', encoding='utf-8').read()
+    P = json.loads(pp[pp.index('{', pp.index('window.P')):pp.rindex('}')+1])
+    D = {}
+    for f in sorted(glob.glob(f'{ROOT}/data/k/*.js')):
+        t = open(f, encoding='utf-8').read().strip()
+        t = t[t.index('(')+1:t.rindex(')')]
+        d = json.loads(t)
+        D[d['c']] = d
+    return K, PIC, P, D
+
+K, PIC, P, D = load()
+BY = {r[0]: i for i, r in enumerate(K)}
+AUDIO = set()
+for line in os.popen('cd %s && git ls-tree -r HEAD --name-only audio 2>/dev/null' % ROOT).read().split('\n'):
+    AUDIO.add(line.strip())
+
+def fnv36(text: str) -> str:
+    n = 0xcbf29ce484222325
+    for b in text.encode('utf-8'):
+        n ^= b
+        n = (n * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    if n == 0:
+        n = 1
+    # base36
+    out = ''
+    while n:
+        n, r = divmod(n, 36)
+        out = '0123456789abcdefghijklmnopqrstuvwxyz'[r] + out
+    return out
+
+def audio_path(key):
+    h = fnv36(key)
+    path = f'audio/{h[:2]}/{h}.mp3'
+    return path if path in AUDIO else None
+
+# ---------- 텍스트 도우미 ----------
+def esc(s):
+    return html.escape(str(s), quote=True)
+
+KJ = None
+def escKo(s):
+    s = esc(s)
+    s = s.replace(chr(0x2060), '')
+    s = re.sub('([가-힣])[(]', lambda m: m.group(1) + chr(0x2060) + '(', s)
+    s = re.sub('[)](?=[가-힣])', ')' + chr(0x2060), s)
+    return s
+
+KW = re.compile(r'[ァ-ヶー・]{2,}')
+def rb(segs, ch=None):
+    out = []
+    for t, r in segs:
+        if not r:
+            out.append(KW.sub(lambda m: f'<span class="nw">{m.group(0)}</span>', esc(t)))
+        else:
+            h = esc(t).replace(esc(ch), f'<mark>{esc(ch)}</mark>') if ch else esc(t)
+            cls = ' class="nb"' if len(t) <= 6 else ''
+            out.append(f'<ruby{cls}>{h}<rt>{esc(r)}</rt></ruby>')
+    return ''.join(out)
+
+def kana(s):
+    return re.sub(r'[.\-]', '', s or '')
+
+def flow(text, last='b'):
+    s = str(text or '')
+    parts = re.split(r'\s+→\s*', s)
+    if len(parts) == 1:
+        return escKo(s)
+    arr = '<span class="arr">\u00a0→</span>'
+    tail_n = 2 if len(parts) >= 3 else 1
+    head, tail = parts[:-tail_n], parts[-tail_n:]
+    out = [f'<span class="st">{escKo(p)}{arr}</span>' for p in head]
+    if len(tail) == 1:
+        out.append(f'<{last} class="st">{escKo(tail[0])}</{last}>')
+    else:
+        out.append(f'<span class="st">{escKo(tail[0])}{arr} <{last}>{escKo(tail[1])}</{last}></span>')
+    return ' '.join(out)
+
+def jo(r, t):
+    n = r[8][t-3] if r[8] else None
+    return r[t][:n] if n is not None else r[t]
+
+def gai(r, t):
+    n = r[8][t-3] if r[8] else None
+    return r[t][n:] if n is not None else []
+
+def part_info(el):
+    if el in P:
+        return P[el]
+    if el in BY:
+        return (K[BY[el]][6][0], '')
+    return (el, '')
+
+def enc(ch):
+    from urllib.parse import quote
+    return quote(ch, safe='')
+
+# ---------- 색인 ----------
+PART_IDS = {}
+for i, r in enumerate(K):
+    for el in set(r[7]):
+        PART_IDS.setdefault(el, []).append(i)
+
+# 단어 색인: 이 글자가 들어간 단어 (다른 한자 페이지의 예문에서 모은 것)
+WORD_IDS = {}
+for i, r in enumerate(K):
+    d = D[r[0]]
+    for x in d.get('x') or []:
+        wtext = ''.join(t for t, _ in x['w'])
+        wread = ''.join(rd or t for t, rd in x['w'])
+        for ch in wtext:
+            if ch in BY:
+                WORD_IDS.setdefault(ch, []).append((wtext, wread, x.get('ko', ''), x.get('t', 'on')))
+
+from functools import lru_cache
+
+def similar(ch, n=8):
+    """부품을 2개 이상 함께 쓰는 글자"""
+    i = BY[ch]
+    mine = set(K[i][7])
+    if len(mine) < 2:
+        return []
+    cand = {}
+    for el in mine:
+        for j in PART_IDS.get(el, []):
+            if j != i:
+                cand[j] = cand.get(j, 0) + 1
+    order = sorted((j for j, c in cand.items() if c >= 2), key=lambda j: (-cand[j], K[j][1], j))
+    return order[:n]
+
+def same_sound(ch, n=10):
+    i = BY[ch]
+    out = []
+    for reading in K[i][5]:
+        for j, r in enumerate(K):
+            if j != i and reading in r[5] and j not in out:
+                out.append(j)
+    out.sort(key=lambda j: (K[j][1], j))
+    return out[:n], len(out)
+
+# ---------- 페이지 조각 ----------
+def head(title, desc, canonical, og_image=None, extra=''):
+    og_img = f'\n<meta property="og:image" content="{og_image}">' if og_image else ''
+    return f'''<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)}</title>
+<meta name="description" content="{esc(desc)}">
+<link rel="canonical" href="{canonical}">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="빛나는 일본어">
+<meta property="og:title" content="{esc(title)}">
+<meta property="og:description" content="{esc(desc)}">
+<meta property="og:url" content="{canonical}">
+<meta property="og:locale" content="ko_KR">{og_img}
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#FBF9F5">
+<link rel="stylesheet" href="/style.css?v={V}">
+{extra}</head>
+<body class="static">
+'''
+
+def header():
+    return '''<header>
+  <a class="logo" href="/"><span class="spark" aria-hidden="true">✨</span><span><b>빛나는 일본어</b><small lang="ja">キラキラ日本語</small></span></a>
+  <nav>
+    <a href="/#/n5">N5</a><a href="/#/n4">N4</a><a href="/#/n3">N3</a><a href="/#/n2">N2</a><a href="/#/n1">N1</a><i class="sep"></i>
+    <a href="/#/parts">그림 조각</a><a href="/#/test">테스트</a><a href="/#/random">랜덤</a><a href="/#/guide">가이드</a>
+  </nav>
+</header>
+'''
+
+FOOTER_NAV = '<p class="fnav"><a href="/">홈</a><a href="/about/">소개</a><a href="/contact/">문의</a><a href="/privacy/">개인정보처리방침</a><a href="/terms/">이용약관</a><a href="/sitemap.xml">사이트맵</a></p>'
+
+def footer():
+    return f'''<footer>
+  <p class="flogo"><b>빛나는 일본어</b> · <span lang="ja">キラキラ日本語</span></p>
+  {FOOTER_NAV}
+  <p>데이터: <a href="https://www.edrdg.org/wiki/index.php/KANJIDIC_Project">KANJIDIC2</a> (EDRDG, CC BY-SA 4.0) ·
+  <a href="https://kanjivg.tagaini.net/">KanjiVG</a> (Ulrich Apel, CC BY-SA 3.0) ·
+  <a href="https://github.com/libhangul/libhangul">libhangul hanja.txt</a> (Choe Hwanjin, BSD) ·
+  <a href="https://www.edrdg.org/jmdict/j_jmdict.html">JMdict</a> (EDRDG, CC BY-SA 4.0)</p>
+</footer>
+'''
+
+SCRIPT = '''<script>
+// 음성: 미리 만든 자연음성 mp3를 먼저 재생하고, 없으면 브라우저 일본어 음성으로 읽습니다.
+(function(){
+  function speak(t){ if(!window.speechSynthesis) return; var u=new SpeechSynthesisUtterance(t); u.lang='ja-JP'; u.rate=.9;
+    var v=speechSynthesis.getVoices().filter(function(x){return /^ja([-_]|$)/i.test(x.lang)})[0]; if(v) u.voice=v;
+    speechSynthesis.cancel(); speechSynthesis.speak(u); }
+  document.addEventListener('click', function(e){
+    var b=e.target.closest('[data-say]'); if(!b) return;
+    var src=b.getAttribute('data-src'), said=false;
+    if(src){ var a=new Audio(src); a.addEventListener('error',function(){ if(!said){said=true; speak(b.getAttribute('data-say'));} });
+      a.play().catch(function(){ if(!said){said=true; speak(b.getAttribute('data-say'));} }); return; }
+    speak(b.getAttribute('data-say'));
+  });
+})();
+</script>
+'''
+
+def svg_color(ch, parts):
+    color = {}
+    for n, (el, _) in enumerate(parts):
+        key = el or '#'+str(n)
+        if key not in color:
+            color[key] = len(color) % 6
+    out = ['<svg class="kv" viewBox="0 0 109 109" role="img" aria-label="%s의 그림 조각별 색 구분"><path class="guide" d="M54.5,0V109M0,54.5H109"/>' % esc(ch)]
+    order = []
+    for n, (el, paths) in enumerate(parts):
+        c = color[el or '#'+str(n)]
+        out.append(f'<g class="p{c}">' + ''.join(f'<path d="{d}"/>' for d in paths) + '</g>')
+    out.append('</svg>')
+    return ''.join(out)
+
+def svg_strokes(ch, parts, total):
+    paths = [d for _, ps in parts for d in ps]
+    out = ['<svg class="kv draw" viewBox="0 0 109 109" role="img" aria-label="%s의 획순, 총 %d획"><path class="guide" d="M54.5,0V109M0,54.5H109"/>' % (esc(ch), total)]
+    for n, d in enumerate(paths):
+        nums = re.findall(r'-?[\d.]+', d)
+        x, y = (nums + ['0', '0'])[:2]
+        out.append(f'<path d="{d}" pathLength="1" style="animation-delay:{n*0.5}s"/>')
+        out.append(f'<text class="num" x="{float(x)-6:g}" y="{float(y)+2:g}">{n+1}</text>')
+    out.append('</svg>')
+    return ''.join(out)
+
+def spk_button(text, key, label):
+    p = audio_path(key) if key is not None else None
+    attr = f' data-src="/{p}"' if p else ''
+    return f'<button class="spk" type="button" data-say="{esc(text)}"{attr} aria-label="{esc(label)} 듣기">🔊</button>'
+
+def kanji_page(ch):
+    i = BY[ch]
+    r = K[i]
+    d = D[ch]
+    e = d.get('e') or {}
+    lv, strokes, eum = r[1], r[2], r[5]
+    means = r[6]
+    on, kun = jo(r, 3), jo(r, 4)
+    on_g, kun_g = gai(r, 3), gai(r, 4)
+    url = f'{SITE}/k/{enc(ch)}/'
+    pic = e.get('pic_ko') or PIC.get(ch, '')
+    exp = e.get('exp', '')
+    chain = e.get('chain', '')
+    note = e.get('note', '')
+    typ = e.get('type', '')
+
+    title = f'{ch} {means[0]}' + (f' (음 {eum[0]})' if eum else '') + f' · JLPT N{lv} 한자 읽기·예문 | 빛나는 일본어'
+    # 설명: 150자 안팎
+    read_txt = ' '.join([('음독 ' + '・'.join(on)) if on else '', ('훈독 ' + '・'.join(kana(x) for x in kun)) if kun else '']).strip()
+    eum_txt = ('한국 한자음 ' + '·'.join(eum)) if eum else '한국 한자음 미정'
+    desc = f'{ch}({means[0]}, {eum_txt})는 JLPT N{lv} 상용한자 {i+1}번, 총 {strokes}획입니다. {exp}'
+    if len(desc) > 155:
+        desc = desc[:152].rsplit(' ', 1)[0] + '…'
+    desc += ' ' + read_txt + ' 연상 그림과 예문으로 익혀 보세요.'
+    if len(desc) > 175:
+        desc = desc[:172].rsplit(' ', 1)[0] + '…'
+
+    # 대표 발음
+    rep_key = '、'.join([x for x in [on[0] if on else '', kana(kun[0]) if kun else ''] if x])
+    rep_say = kana(rep_key)
+    rep_btn = f'<button class="btn" type="button" data-say="{esc(rep_say)}"' + (f' data-src="/{audio_path(rep_key)}"' if audio_path(rep_key) else '') + '>🔊 대표 발음 듣기</button>'
+
+    prev_i, next_i = (i-1 if i > 0 else None), (i+1 if i < len(K)-1 else None)
+    pn = ''
+    if prev_i is not None:
+        pn += f'<a href="/k/{enc(K[prev_i][0])}/">‹ {prev_i} <span lang="ja">{esc(K[prev_i][0])}</span></a>'
+    if next_i is not None:
+        pn += f'<a href="/k/{enc(K[next_i][0])}/">{next_i+2} <span lang="ja">{esc(K[next_i][0])}</span> ›</a>'
+
+    # 그림 세 칸
+    parts_svg = svg_color(ch, d.get('p') or [])
+    strokes_svg = svg_strokes(ch, d.get('p') or [], strokes)
+    pic_img = f'<img class="kv" src="/img/{ord(ch):x}.webp" alt="{esc(pic)}" width="260" height="260" loading="eager" decoding="async">'
+
+    # 기본 정보
+    info = ['<section class="card kinfo"><div class="ch2"><h2>기본 정보</h2></div><dl class="read">']
+    info.append(f'<dt>한국 한자음</dt><dd class="eum">{esc("·".join(eum) or "—")}</dd>')
+    info.append('<dt>음독 <small lang="ja">(音読み)</small></dt><dd lang="ja">' +
+                (''.join(f'<span class="kana on">{esc(x)}</span>' for x in on) or '—') + '</dd>')
+    info.append('<dt>훈독 <small lang="ja">(訓読み)</small></dt><dd lang="ja">' +
+                (''.join(f'<span class="kana kun">{esc(x)}</span>' for x in kun) or '—') + '</dd>')
+    if on_g or kun_g:
+        info.append('<dt>표 외 읽기 <small>(상용한자표 밖)</small></dt><dd lang="ja">' +
+                    ''.join(f'<span class="kana on gai">{esc(x)}</span>' for x in on_g) +
+                    ''.join(f'<span class="kana kun gai">{esc(x)}</span>' for x in kun_g) + '</dd>')
+    info.append(f'<dt>핵심 뜻</dt><dd>“{esc(means[0])}”' + (' · ' + esc(', '.join(means[1:])) if len(means) > 1 else '') + '</dd>')
+    info.append(f'<dt>급수·획수</dt><dd>JLPT N{lv} · 상용한자 {i+1}/2136번 · 총 {strokes}획</dd>')
+    info.append('</dl></section>')
+
+    # 모양 해설
+    ety = ['<section class="card kety"><div class="ch2"><h2>한자 모양 해설</h2>' +
+           (f'<span class="type">{esc(typ)}문자</span>' if typ else '') + '</div><div class="etybody">']
+    if e.get('parts'):
+        ety.append('<ul class="roles">')
+        for p in e['parts']:
+            nm = f' {esc(p["name"])}' if p.get('name') and p['name'] != p['c'] else ''
+            ety.append(f'<li><b lang="ja">{esc(p["c"])}</b> <span class="role">{esc(p.get("role",""))}</span>{nm}</li>')
+        ety.append('</ul>')
+    ety.append('<div class="etytxt">')
+    ety.append(f'<p class="exp">{flow(exp)}</p>')
+    if chain:
+        ety.append(f'<p class="chain">{flow(chain)}</p>')
+    if note:
+        ety.append(f'<p class="note">{escKo(note)}</p>')
+    ety.append('</div></div></section>')
+
+    # 부품 조합 (formula)
+    formula = ''
+    chips = []
+    seen = set()
+    for p in (e.get('parts') or []):
+        el = p['c']
+        if el == ch or el in seen:
+            continue
+        seen.add(el)
+        nm, em = part_info(el)
+        href = f'/k/{enc(el)}/' if el in BY else f'/#/part/{enc(el)}'
+        lbl = f' {esc(nm)}' if nm != el else ''
+        chips.append(f'<a class="chip" href="{href}"><span class="e">{em}</span><span><b lang="ja">{esc(el)}</b>{lbl}</span></a>')
+    if chips:
+        formula = f'<p class="formula"><b lang="ja">{esc(ch)}</b> = ' + ' + '.join(chips) + '</p>'
+    elif not e.get('parts'):
+        formula = f'<p class="formula"><span><b lang="ja">{esc(ch)}</b>은(는) 더 나눌 수 없는 기본 글자입니다. 다른 한자의 그림 조각으로 쓰입니다.</span></p>'
+
+    # 학습 포인트
+    learn = ['<section class="card learn"><div class="ch2"><h2>학습 포인트</h2><small>읽기 · 부품 · 함께 보면 좋은 글자</small></div>']
+    # 읽기
+    if on and kun:
+        on_note, kun_note, rg = f'음독 {len(on)}개', f'훈독 {len(kun)}개', '와'
+    elif on:
+        on_note, kun_note, rg = f'음독 {len(on)}개', '', '만'
+    elif kun:
+        on_note, kun_note, rg = '', f'훈독 {len(kun)}개', '만'
+    else:
+        on_note, kun_note, rg = '', '', ''
+    gai_note = f' 상용한자표 밖 읽기 {len(on_g)+len(kun_g)}개도 함께 익혀 두면 실제 문장 읽기에 도움이 됩니다.' if (on_g or kun_g) else ''
+    if on and kun:
+        rtxt = f'음독 {len(on)}개와 훈독 {len(kun)}개가 실려 있습니다.'
+    elif on:
+        rtxt = f'음독 {len(on)}개만 실려 있고 훈독은 없습니다.'
+    elif kun:
+        rtxt = f'훈독 {len(kun)}개만 실려 있고 음독은 없습니다.'
+    else:
+        rtxt = '상용한자표에 실린 읽기가 없습니다.'
+    use = ('음독은 한자어에서, 훈독은 그 말이 쓰이는 일본어 문장에서 주로 만납니다.' if (on and kun)
+           else '음독은 주로 한자어에서 만납니다.' if on
+           else '훈독은 그 말이 쓰이는 일본어 문장에서 주로 만납니다.' if kun else '')
+    learn.append(f'<h3>읽기 정리</h3><p>{esc(ch)}는 일본 상용한자표 기준으로 {rtxt} {use}{gai_note}</p>')
+    # 부품
+    if e.get('parts'):
+        rows = []
+        for p in e['parts']:
+            el = p['c']
+            nm, em = part_info(el)
+            cnt = len(PART_IDS.get(el, []))
+            role = p.get('role', '')
+            label = f'{em} {nm}'.strip() if nm != el else (em or '—')
+            link = f'<a href="/k/{enc(el)}/">{esc(el)}</a>' if el in BY else esc(el)
+            rows.append(f'<tr><td lang="ja" class="pc">{link}</td><td>{esc(label)}</td><td>{esc(role)}</td><td>{(str(cnt) + '자') if cnt else '—'}</td></tr>')
+        learn.append('<h3>부품으로 보는 구조</h3><table class="ktab"><thead><tr><th>부품</th><th>뜻</th><th>역할</th><th>이 부품이 든 한자</th></tr></thead><tbody>'
+                     + ''.join(rows) + '</tbody></table>'
+                     + f'<p>부품의 뜻을 하나씩 붙여 보면 <b>{esc(ch)}</b>의 모양이 왜 이런 뜻이 되었는지 따라갈 수 있습니다.</p>')
+    else:
+        used = len(PART_IDS.get(ch, []))
+        learn.append(f'<h3>부품으로 보는 구조</h3><p>{esc(ch)}는 더 쪼갤 수 없는 기본 글자입니다. '
+                     f'이 글자 자체가 다른 한자의 부품으로 들어가는데, 무려 {used}자의 한자에 쓰입니다. '
+                     f'기본 글자를 확실히 익혀 두면 그 글자가 들어간 한자를 훨씬 빨리 알아봅니다.</p>')
+    # 연상
+    if pic:
+        learn.append(f'<h3>그림으로 기억하기</h3><p>{flow("연상: " + pic)}</p>')
+    # 비슷한 글자
+    sim = similar(ch)
+    if sim:
+        learn.append('<h3>부품이 겹치는 글자</h3><p>아래 글자는 ' + esc(ch) + '와(과) 부품을 두 개 이상 함께 씁니다. 나란히 놓고 다른 부분만 구별해 보세요.</p><div class="grid rel">'
+                     + ''.join(f'<a href="/k/{enc(K[j][0])}/"><span class="ch" lang="ja">{esc(K[j][0])}</span><small>{esc(K[j][6][0])}</small></a>' for j in sim)
+                     + '</div>')
+    # 같은 한국 한자음
+    snd, snd_n = same_sound(ch)
+    if snd and snd_n <= 12:
+        learn.append(f'<h3>같은 한국 한자음({esc("·".join(eum))})으로 읽는 글자</h3><p>한국어 한자음이 같아도 일본어 읽기와 뜻은 전혀 다릅니다. 헷갈리지 않도록 짝지어 익혀 보세요.</p><div class="grid rel">'
+                     + ''.join(f'<a href="/k/{enc(K[j][0])}/"><span class="ch" lang="ja">{esc(K[j][0])}</span><small>{esc(K[j][6][0])}</small></a>' for j in snd)
+                     + '</div>')
+    learn.append('</section>')
+
+    # 예문
+    xs = d.get('x') or []
+    ex_html = []
+    for t, name, rd in (('on', '음독', '・'.join(on)), ('kun', '훈독', '・'.join(kana(x) for x in kun))):
+        lst = [x for x in xs if x.get('t') == t]
+        if not lst:
+            continue
+        body = []
+        for x in lst:
+            wtext = ''.join(s[0] for s in x['w'])
+            wkey = ''.join(rd or t2 for t2, rd in x['w'])
+            wko = x.get('ko', '')
+            sent = x.get('ja') or []
+            skey = ''.join(s[0] for s in sent)
+            ssay = ''.join(rd or t2 for t2, rd in sent)
+            body.append(f'''<div class="exw">
+      <div class="wl"><span class="word" lang="ja">{rb(x['w'], ch)}</span><span class="wko">{escKo(wko)}</span>{spk_button(kana(wkey), wkey, '단어')}</div>
+      <p class="ja" lang="ja">{rb(sent, ch)} {spk_button(ssay, skey, '문장')}</p><p class="kor">{escKo(x.get('kor',''))}</p></div>''')
+        ex_html.append(f'<section class="card exs"><div class="ch2"><span class="tag {t}">{name}</span><b>예시 단어와 문장</b><small lang="ja">{esc(rd)}</small></div>{"".join(body)}</section>')
+
+    # 이 글자가 들어간 다른 단어
+    words = []
+    have = {''.join(s[0] for s in x['w']) for x in xs}
+    seenw = set()
+    for wtext, wread, wko, wt in WORD_IDS.get(ch, []):
+        if wtext in have or wtext in seenw or len(wtext) > 8:
+            continue
+        seenw.add(wtext)
+        words.append((wtext, wread, wko, wt))
+        if len(words) >= 12:
+            break
+    word_html = ''
+    if words:
+        items = ''.join(f'<li><b lang="ja">{esc(w)}</b> <span class="rd" lang="ja">{esc(rd)}</span> — {escKo(ko)}</li>' for w, rd, ko, _ in words)
+        word_html = (f'<section class="card learn"><div class="ch2"><h2>이 글자가 들어간 다른 단어</h2><small>사이트 예문에서 모은 단어</small></div>'
+                     f'<ul class="wordlist">{items}</ul></section>')
+
+    # 관련 한자 (같은 부품)
+    rel = []
+    for el in [x for x in dict.fromkeys(r[7])][:3]:
+        ids = [j for j in PART_IDS.get(el, []) if j != i][:16]
+        if ids:
+            rel.append(f'<h2><a href="/#/part/{enc(el)}">{esc(el)}</a> 그림 조각이 들어간 한자</h2><div class="grid">'
+                       + ''.join(f'<a href="/k/{enc(K[j][0])}/"><span class="ch" lang="ja">{esc(K[j][0])}</span><small>{j+1} {esc(K[j][6][0])}</small></a>' for j in ids)
+                       + '</div>')
+
+    # 구조화 데이터
+    ld = {
+        "@context": "https://schema.org",
+        "@type": "DefinedTerm",
+        "name": f"{ch} ({'·'.join(eum)})",
+        "description": exp,
+        "inDefinedTermSet": {"@type": "DefinedTermSet", "name": "일본 상용한자 2,136자", "url": f"{SITE}/"},
+        "url": url,
+    }
+
+    body = f'''<main>
+<div class="topbar"><a href="/#/n{lv}">← N{lv} 목록으로</a><span class="sp"></span><a href="/">홈</a><span class="pn2">{pn}</span></div>
+<section class="khead"><div class="kbig" lang="ja" aria-hidden="true">{esc(ch)}</div>
+  <div class="kti"><p class="badges l{lv}"><span class="tag">JLPT N{lv}</span> 상용한자 {i+1}번 · 총 {strokes}획{f' <span class="type">{esc(typ)}문자</span>' if typ else ''}</p>
+  <h1 class="kmean"><b>{esc(means[0])}</b>{(' <span>(' + esc(', '.join(means[1:])) + ')</span>') if len(means) > 1 else ''}</h1>
+  <p class="sub">한국 한자음 {esc('·'.join(eum) or '—')}{(' · ' + esc(' '.join([x for x in [('음 ' + '・'.join(on)) if on else '', ('훈 ' + '・'.join(kana(x) for x in kun)) if kun else ''] if x]))) if (on or kun) else ''}</p></div>
+  {rep_btn}</section>
+<div class="kcols">
+ <section class="card kpics"><div class="ch2"><h2>그림으로 보기</h2><small>눈으로 익히는 3단계 시각화</small></div>
+  <div class="pics3">
+   <figure>{parts_svg}<figcaption><b>그림 조각별 색 구분</b></figcaption></figure>
+   <figure>{pic_img}<figcaption><b>연상 그림</b></figcaption></figure>
+   <figure>{strokes_svg}<figcaption><b>획순</b> 총 {strokes}획</figcaption></figure>
+  </div>
+  {f'<p class="story">{flow("연상: " + pic)}</p>' if pic else ''}
+  {formula}</section>
+ {''.join(info)}
+ {''.join(ety)}
+</div>
+{''.join(learn)}
+<div class="sh"><h2>실전 단어 &amp; 예문 학습</h2><span>단어와 문장을 눌러 발음을 들어 보세요</span></div>
+<div class="excols">{''.join(ex_html)}</div>
+{word_html}
+{''.join(rel)}
+<div class="topbar"><a href="/#/n{lv}">← N{lv} 목록으로</a><span class="sp"></span><a href="/">홈</a><span class="pn2">{pn}</span></div>
+</main>
+'''
+
+    extra = f'<script type="application/ld+json">{json.dumps(ld, ensure_ascii=False)}</script>\n'
+    return head(title, desc, url, f'{SITE}/img/{ord(ch):x}.webp', extra) + header() + body + footer() + SCRIPT + '</body>\n</html>\n'
+
+
+# ---------- 필수 4페이지 ----------
+# -*- coding: utf-8 -*-
+
+UPDATED = '2026년 12월 3일'
+
+ABOUT = '''
+<p class="crumb"><a href="/">홈</a> › <b>소개</b></p>
+<h1>빛나는 일본어 소개</h1>
+<p class="lead">일본 상용한자 2,136자를 그림과 소리로 익히는 무료 학습 사이트입니다.</p>
+
+<p>빛나는 일본어(キラキラ日本語)는 일본어를 공부하는 사람이 상용한자 2,136자를 한 자씩 확실히 익히도록 만든 웹사이트입니다.
+한자 목록을 눈으로만 훑고 외우는 대신, 글자가 어떻게 만들어졌는지 그림으로 보고, 실제 문장에서 어떻게 읽고 쓰이는지를 소리로 들으며 익히는 방식을 택했습니다.
+회원 가입도, 결제도 없습니다. 필요한 한자를 찾아 바로 펼쳐 보면 됩니다.</p>
+
+<h2>한자 한 자에 담긴 것</h2>
+<ul>
+<li><b>음독과 훈독</b> — 일본 상용한자표에 실린 읽기를 앞에 두고, 표에 없는 읽기는 ‘표 외 읽기’로 따로 구분했습니다.</li>
+<li><b>한국 한자음과 훈음</b> — 한국어로 이미 아는 한자음(예: 學 → 학)을 발판 삼아 일본어 읽기와 뜻을 연결합니다.</li>
+<li><b>모양 해설</b> — 상형·회의·형성 같은 글자 만들기 방식과 부품(그림 조각)의 역할을 풀어 썼습니다.</li>
+<li><b>연상 그림</b> — 부품 자리에 그 부품의 뜻을 그린 그림을 놓아, 글자 전체를 하나의 장면으로 기억하게 합니다.</li>
+<li><b>획순</b> — 획이 그어지는 순서를 애니메이션으로 보여 줍니다. 종이에 두세 번 따라 쓰면 형태가 오래 남습니다.</li>
+<li><b>단어와 예문</b> — 한자마다 실제로 쓰이는 단어와 문장을 후리가나와 함께 싣고 한국어 번역을 붙였습니다.</li>
+<li><b>소리</b> — 단어와 문장을 일본어 음성으로 미리 만들어 두어, 누르면 바로 들립니다.</li>
+</ul>
+
+<h2>숫자로 보기</h2>
+<ul>
+<li>한자 <b>2,136자</b> — N5 80자 · N4 166자 · N3 371자 · N2 369자 · N1 1,150자</li>
+<li>단어와 예문 <b>6,006쌍</b></li>
+<li>연상 그림 <b>2,136장</b></li>
+<li>그림 조각(부품) <b>820가지</b></li>
+<li>음성 <b>1만 2천여 개</b></li>
+</ul>
+
+<h2>어떻게 만들었나요</h2>
+<p>한자 정보와 글자 모양은 KANJIDIC2, KanjiVG, JMdict, libhangul 한자 자료를 바탕으로 정리했고,
+읽기·예문·후리가나는 표본이 아니라 전수로 검수했습니다. 검수에서 확인된 오류는 데이터에 반영해 다시 배포합니다.
+그래도 사람이 만드는 자료인 만큼 틀린 곳이 남아 있을 수 있습니다. 발견하시면 <a href="/contact/">문의</a>로 알려 주세요. 확인해 고치겠습니다.</p>
+<p>연상 그림과 해설, 음성은 이 사이트를 위해 따로 만들었습니다. 한자를 처음 접하는 사람도 부담 없이 시작할 수 있도록 어려운 용어는 되도록 풀어 썼습니다.</p>
+
+<h2>이렇게 쓰면 좋습니다</h2>
+<ol>
+<li>레벨별 목록에서 오늘 볼 분량을 정합니다. (<a href="/#/n5">N5</a>부터 <a href="/#/n1">N1</a>까지)</li>
+<li>한자 페이지에서 그림 조각과 연상 그림, 획순을 먼저 봅니다.</li>
+<li>예문을 소리 내어 따라 읽습니다.</li>
+<li>암기 테스트로 확인하고, 헷갈린 한자는 다시 펼쳐 봅니다.</li>
+</ol>
+<p>순서와 방법을 더 자세히 알고 싶으면 <a href="/#/guide">학습 가이드</a>를 봐 주세요.</p>
+
+<h2>운영</h2>
+<p>빛나는 일본어는 강빛나가 개인으로 만들고 운영합니다. 사이트는 무료이며, 운영 비용을 위해 Google AdSense 광고를 싣습니다.
+광고는 학습 내용과 무관하게 표시될 수 있고, 광고를 눌러야 하는 의무는 없습니다.
+개인정보 처리에 대해서는 <a href="/privacy/">개인정보처리방침</a>을, 이용 조건은 <a href="/terms/">이용약관</a>을 봐 주세요.</p>
+<p class="updated">최종 수정 {{UPDATED}}</p>
+'''.replace('{{UPDATED}}', UPDATED)
+
+CONTACT = '''
+<p class="crumb"><a href="/">홈</a> › <b>문의</b></p>
+<h1>문의</h1>
+<p class="lead">사이트에 대해 궁금한 점이나 고칠 곳을 알려 주세요.</p>
+
+<p>이메일 <b><a href="mailto:bnutopia@naver.com">bnutopia@naver.com</a></b> 으로 보내 주시면 확인합니다.
+보통 2~3일 안에 답장 드리지만, 주말이나 명절에는 늦어질 수 있습니다.</p>
+
+<h2>이런 내용을 보내 주세요</h2>
+<ul>
+<li><b>오탈자와 오류</b> — 화면에 보이는 한자와 페이지 주소(예: https://kirakiranihongo.com/k/枠/)를 함께 적어 주시면 빨리 찾습니다.
+읽기, 뜻, 후리가나, 한국어 번역 중 어느 부분이 틀렸는지 알려 주세요.</li>
+<li><b>소리가 나지 않거나 화면이 깨질 때</b> — 쓰시는 기기와 브라우저(예: 아이폰 사파리, 윈도우 크롬)를 적어 주세요.</li>
+<li><b>학습 기능 건의</b> — 있었으면 하는 기능, 헷갈리는 부분, 설명이 어려운 곳.</li>
+<li><b>저작권</b> — 권리자이시고 게시된 자료의 이용 중단을 원하시면 해당 페이지 주소와 권리 관계를 알려 주세요. 확인 후 조치하겠습니다.</li>
+<li><b>제휴·광고</b> — 사이트 성격에 맞는 학습·교육 관련 제안만 검토합니다.</li>
+</ul>
+
+<h2>답장이 늦어질 수 있는 경우</h2>
+<p>개별 한자의 학습 순서나 시험 대비 상담처럼 답이 하나로 정해지지 않는 질문에는 짧게 답하거나 답장이 늦을 수 있습니다.
+사이트에 실린 내용에 대한 확인과 수정 요청을 우선해서 봅니다.</p>
+
+<h2>보내지 말아 주세요</h2>
+<p>주민등록번호, 카드 번호, 비밀번호처럼 민감한 정보는 보내지 마세요.
+이 사이트는 회원 가입도 결제도 없으므로, 그런 정보를 요청하는 일은 없습니다.</p>
+<p class="updated">최종 수정 {{UPDATED}}</p>
+'''.replace('{{UPDATED}}', UPDATED)
+
+PRIVACY = '''
+<p class="crumb"><a href="/">홈</a> › <b>개인정보처리방침</b></p>
+<h1>개인정보처리방침</h1>
+<p class="lead">빛나는 일본어(kirakiranihongo.com)는 이용자의 개인정보를 소중히 다루며, 아래와 같이 처리 방침을 밝힙니다.</p>
+
+<h2>1. 수집하는 정보</h2>
+<p>이 사이트는 회원 가입 기능이 없고, 이름·전화번호·주소 같은 개인정보를 입력받지 않습니다.
+다만 서비스를 운영하는 과정에서 아래 정보가 자동으로 만들어지거나 이용자의 브라우저에 저장됩니다.</p>
+<ul>
+<li><b>접속 기록</b> — 웹 서버와 호스팅(GitHub Pages)이 남기는 접속 IP, 브라우저 종류, 방문 시각, 요청한 페이지 주소. 보안과 오류 확인을 위한 것입니다.</li>
+<li><b>브라우저 저장소</b> — 학습 진도(본 한자 표시), 일본어 읽기 표시 여부 같은 설정을 이용자의 브라우저 저장소(localStorage)에 저장합니다.
+이 값은 서버로 보내지 않으며, 브라우저 데이터를 지우면 함께 사라집니다.</li>
+<li><b>문의 메일</b> — 이용자가 문의를 보내면 그때 적어 주신 이메일 주소와 내용을 받습니다.</li>
+</ul>
+
+<h2>2. 이용 목적</h2>
+<ul>
+<li>학습 페이지와 음성 등 서비스 제공</li>
+<li>화면 오류와 접속 문제 확인</li>
+<li>문의 응대</li>
+<li>광고 게재와 이용 현황 확인(개인을 알아볼 수 없는 형태)</li>
+</ul>
+<p>위 목적 밖으로 이용하지 않으며, 이용자의 정보를 판매하거나 제3자에게 제공하지 않습니다. 법령에 따라 요구받는 경우는 예외입니다.</p>
+
+<h2>3. 쿠키와 광고</h2>
+<p>이 사이트는 Google AdSense로 광고를 게재합니다. Google을 포함한 제3자 공급업체는 쿠키를 사용해
+이용자의 이전 방문 기록에 기반한 광고(맞춤형 광고)를 표시할 수 있습니다.</p>
+<ul>
+<li>Google은 광고 쿠키를 사용해 이 사이트와 다른 사이트의 방문 기록에 따라 광고를 게재합니다.</li>
+<li>맞춤형 광고를 원하지 않으면 <a href="https://adssettings.google.com" target="_blank" rel="noopener">adssettings.google.com</a>에서 끌 수 있습니다.
+광고 자체는 계속 표시되지만, 이용자의 관심사에 맞춘 광고는 나오지 않습니다.</li>
+<li>Google의 광고 기술에 대한 자세한 내용은 <a href="https://policies.google.com/technologies/ads" target="_blank" rel="noopener">policies.google.com/technologies/ads</a>를 참고하세요.</li>
+<li>브라우저 설정에서 쿠키를 모두 막을 수도 있습니다. 다만 학습 진도 저장 같은 기능이 제대로 동작하지 않을 수 있습니다.</li>
+<li>유럽 경제 지역 등 일부 지역에서는 광고 게재 전에 동의를 묻는 안내가 표시될 수 있습니다.</li>
+</ul>
+
+<h2>4. 보관과 파기</h2>
+<p>문의 메일은 처리 목적을 다한 뒤 지체 없이 파기합니다. 다만 분쟁 대응이나 법령상 보존이 필요한 경우에는 해당 기간 동안 보관할 수 있습니다.
+접속 기록은 호스팅 제공자의 보관 정책을 따릅니다.</p>
+
+<h2>5. 이용자의 권리</h2>
+<p>이용자는 자신의 정보에 대한 열람·정정·삭제를 요청할 수 있습니다. 문의 메일로 알려 주시면 확인 후 처리합니다.
+브라우저에 저장된 학습 진도와 설정은 이용자가 브라우저 설정에서 직접 지울 수 있습니다.</p>
+
+<h2>6. 아동의 개인정보</h2>
+<p>이 사이트는 만 14세 미만 아동을 대상으로 개인정보를 따로 수집하지 않습니다.</p>
+
+<h2>7. 안전성 확보 조치</h2>
+<p>사이트는 HTTPS로만 접속되며, 개인정보를 저장하는 자체 데이터베이스를 운영하지 않습니다.</p>
+
+<h2>8. 개인정보 관련 문의처</h2>
+<p>개인정보 처리와 관련한 문의는 <a href="mailto:bnutopia@naver.com">bnutopia@naver.com</a> 으로 보내 주세요.</p>
+
+<h2>9. 방침의 변경</h2>
+<p>내용이 바뀌면 이 페이지에 바뀐 내용과 시행일을 적어 알립니다. 이용자에게 중요한 변경은 시행 전에 미리 알립니다.</p>
+<p class="updated">시행일 {{UPDATED}}</p>
+'''.replace('{{UPDATED}}', UPDATED)
+
+TERMS = '''
+<p class="crumb"><a href="/">홈</a> › <b>이용약관</b></p>
+<h1>이용약관</h1>
+<p class="lead">빛나는 일본어를 이용할 때 적용되는 조건입니다.</p>
+
+<h2>제1조 (목적)</h2>
+<p>이 약관은 빛나는 일본어(kirakiranihongo.com, 이하 “사이트”)가 제공하는 일본어·한자 학습 서비스의 이용 조건과
+운영자와 이용자의 권리·의무를 정하는 것을 목적으로 합니다.</p>
+
+<h2>제2조 (정의)</h2>
+<ul>
+<li>“사이트”란 운영자가 인터넷으로 제공하는 일본어·한자 학습 웹페이지와 그에 딸린 자료를 말합니다.</li>
+<li>“이용자”란 사이트에 접속해 서비스를 이용하는 사람을 말합니다.</li>
+<li>“콘텐츠”란 사이트에 실린 한자 해설, 연상 그림, 음성, 예문 번역, 그 밖의 자료를 말합니다.</li>
+</ul>
+
+<h2>제3조 (약관의 효력과 변경)</h2>
+<p>이 약관은 사이트에 게시함으로써 효력이 생깁니다. 운영자는 필요하면 약관을 바꿀 수 있고, 바뀐 약관은 게시한 때부터 적용됩니다.
+이용자에게 불리한 중요한 변경은 시행일과 이유를 함께 알립니다.</p>
+
+<h2>제4조 (서비스의 내용)</h2>
+<p>사이트는 일본 상용한자 2,136자의 읽기·뜻·모양 해설·연상 그림·획순·단어와 예문·음성을 제공합니다.
+서비스는 무료이며, 운영자는 사전 예고 없이 내용을 더하거나 바꿀 수 있습니다.</p>
+
+<h2>제5조 (서비스의 중단)</h2>
+<p>서버나 호스팅 점검, 설비 고장, 통신 장애, 천재지변, 그 밖에 운영상 필요한 경우 서비스의 전부나 일부를 잠시 멈출 수 있습니다.
+운영자는 중단으로 이용자에게 생긴 손해에 대해 책임지지 않습니다. 다만 가능한 경우에는 미리 알립니다.</p>
+
+<h2>제6조 (지식재산권)</h2>
+<p>사이트가 직접 만든 콘텐츠(한자 해설, 연상 그림, 음성, 번역, 화면 구성)의 저작권은 운영자에게 있습니다.
+개인 학습을 위한 열람과 인쇄는 자유롭게 하실 수 있습니다. 다만 출처를 밝히지 않은 복제·배포, 상업적 이용,
+사이트 전체를 복제한 다른 사이트나 앱 제작은 허락하지 않습니다.</p>
+
+<h2>제7조 (외부 자료의 라이선스)</h2>
+<p>한자 정보와 글자 모양 데이터 일부는 아래 자료를 바탕으로 했으며, 각 자료의 라이선스를 따릅니다.</p>
+<ul>
+<li>KANJIDIC2, JMdict — Electronic Dictionary Research and Development Group, CC BY-SA 4.0</li>
+<li>KanjiVG — Ulrich Apel, CC BY-SA 3.0</li>
+<li>libhangul 한자 자료 — Choe Hwanjin, BSD</li>
+</ul>
+<p>이 자료를 다시 사용하려면 원 저작자의 라이선스 조건을 확인해 주세요.</p>
+
+<h2>제8조 (금지 행위)</h2>
+<ul>
+<li>사이트의 자료를 자동화된 방법으로 대량 수집(크롤링·스크래핑)하는 행위</li>
+<li>자료를 복제해 다른 사이트나 앱에 그대로 올리는 행위</li>
+<li>서비스 운영을 방해하거나 서버에 지나친 부담을 주는 행위</li>
+<li>다른 사람의 저작권·초상권 등 권리를 침해하는 행위</li>
+<li>법령이나 공공질서에 어긋나는 행위</li>
+</ul>
+
+<h2>제9조 (면책)</h2>
+<p>사이트의 내용은 학습을 돕기 위한 참고 자료입니다. 운영자는 내용의 정확성과 완전성을 보장하지 않으며,
+일본어 시험 결과나 학습 성과를 보장하지 않습니다. 자료의 오류로 이용자에게 생긴 손해에 대해 운영자는
+고의나 중대한 과실이 없는 한 책임지지 않습니다. 오류를 발견하시면 <a href="/contact/">문의</a>로 알려 주세요. 확인해 고치겠습니다.</p>
+
+<h2>제10조 (광고)</h2>
+<p>사이트는 운영 비용을 위해 Google AdSense 광고를 게재합니다. 광고 내용은 광고 제공자가 정하며,
+운영자는 광고된 상품이나 서비스에 대해 책임지지 않습니다.</p>
+
+<h2>제11조 (준거법과 분쟁)</h2>
+<p>이 약관은 대한민국 법에 따라 해석합니다. 사이트 이용과 관련해 다툼이 생기면 운영자와 이용자가 성실히 협의해 해결하고,
+협의가 되지 않으면 관할 법원에 따릅니다.</p>
+
+<h2>제12조 (문의)</h2>
+<p>약관에 대한 문의는 <a href="mailto:bnutopia@naver.com">bnutopia@naver.com</a> 으로 보내 주세요.</p>
+
+<p class="updated">이 약관은 {{UPDATED}}부터 시행합니다.</p>
+'''.replace('{{UPDATED}}', UPDATED)
+
+PAGES = {
+    'about': ('빛나는 일본어 소개 · 일본 상용한자 2,136자를 그림과 소리로', ABOUT,
+              '일본 상용한자 2,136자를 연상 그림·획순·음성·예문으로 익히는 무료 학습 사이트 빛나는 일본어를 소개합니다.'),
+    'contact': ('문의 · 빛나는 일본어', CONTACT,
+                '빛나는 일본어에 오탈자, 오류, 학습 기능 건의, 저작권, 제휴 문의를 보내는 방법을 안내합니다.'),
+    'privacy': ('개인정보처리방침 · 빛나는 일본어', PRIVACY,
+                '빛나는 일본어의 개인정보 수집 항목, 쿠키와 Google AdSense 광고, 보관과 파기, 이용자 권리를 안내합니다.'),
+    'terms': ('이용약관 · 빛나는 일본어', TERMS,
+              '빛나는 일본어 무료 학습 서비스의 이용 조건, 지식재산권, 금지 행위, 면책 조항을 정한 약관입니다.'),
+}
+
+def doc_page(slug):
+    title, body, desc = PAGES[slug]
+    url = f'{SITE}/{slug}/'
+    return head(title, desc, url) + header() + '<main class="doc">' + body + '</main>\n' + footer() + '</body>\n</html>\n'
+
+
+# ---------- 파일 쓰기 ----------
+# -*- coding: utf-8 -*-
+def build_kanji(only=None):
+    n = 0
+    targets = [only] if only else [r[0] for r in K]
+    for ch in targets:
+        d = os.path.join(ROOT, 'k', ch)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, 'index.html'), 'w', encoding='utf-8') as f:
+            f.write(kanji_page(ch))
+        n += 1
+    return n
+
+def build_docs():
+    for slug in PAGES:
+        d = os.path.join(ROOT, slug)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, 'index.html'), 'w', encoding='utf-8') as f:
+            f.write(doc_page(slug))
+
+def build_robots():
+    with open(os.path.join(ROOT, 'robots.txt'), 'w', encoding='utf-8') as f:
+        f.write('User-agent: *\nAllow: /\n\nSitemap: %s/sitemap.xml\n' % SITE)
+
+def build_sitemap():
+    import datetime
+    today = '2026-12-03'
+    urls = [f'{SITE}/', f'{SITE}/about/', f'{SITE}/contact/', f'{SITE}/privacy/', f'{SITE}/terms/']
+    urls += [f'{SITE}/k/{enc(r[0])}/' for r in K]
+    body = ''.join(f'<url><loc>{u}</loc><lastmod>{today}</lastmod></url>\n' for u in urls)
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+           '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + body + '</urlset>\n')
+    with open(os.path.join(ROOT, 'sitemap.xml'), 'w', encoding='utf-8') as f:
+        f.write(xml)
+    return len(urls)
+
+if __name__ == '__main__':
+    what = sys.argv[1] if len(sys.argv) > 1 else 'all'
+    if what in ('all', 'kanji'):
+        print('kanji', build_kanji(sys.argv[2] if len(sys.argv) > 2 else None))
+    if what in ('all', 'docs'):
+        build_docs(); print('docs 4')
+    if what in ('all', 'robots'):
+        build_robots(); print('robots')
+    if what in ('all', 'sitemap'):
+        print('sitemap', build_sitemap())
