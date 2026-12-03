@@ -2,7 +2,7 @@
 
 JLPT N5~N1 상용한자 **2,136자**를 그림 조각(부수·구성 요소)으로 익히는 학습 사이트입니다.
 
-- 🌐 **바로 보기:** <https://kangbitna90.github.io/kirakira-jp/>
+- 🌐 **바로 보기:** <https://kangbitna90.github.io/kirakiranihongo/>
 - 📱 모바일 Safari/Chrome 지원 · 설치 없이 브라우저에서 실행
 
 ## 들어 있는 것
