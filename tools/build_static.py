@@ -33,9 +33,9 @@ def load():
 
 K, PIC, P, D = load()
 BY = {r[0]: i for i, r in enumerate(K)}
-AUDIO = set()
-for line in os.popen('cd %s && git ls-tree -r HEAD --name-only audio 2>/dev/null' % ROOT).read().split('\n'):
-    AUDIO.add(line.strip())
+import subprocess  # os.popen + 2>/dev/null 은 윈도우에서 실패해 음성이 통째로 빠졌다
+AUDIO = set(subprocess.run(['git', '-C', ROOT, 'ls-tree', '-r', 'HEAD', '--name-only', 'audio'], capture_output=True, text=True).stdout.split())
+assert AUDIO, '음성 파일 목록을 읽지 못했습니다 (git 저장소 안에서 실행하세요)'
 
 def fnv36(text: str) -> str:
     n = 0xcbf29ce484222325
